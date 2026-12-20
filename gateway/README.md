@@ -6,25 +6,11 @@ design and roadmap at `notebook/projects/aya-gateway/README.md`.
 
 ## Status
 
-**Not currently deployed.** The `aya-gateway` container on Babar (Synology
-DS224+) was stopped on purpose on 2026-10-26; the container and its `.env`
-are kept. The DSM reverse-proxy rule and the DNS record for
-`gateway.monocularjack.com` have since been removed, so that hostname does
-not exist. Port 8080 on Babar stays reserved for the gateway.
-
-Host-side instructions below (bootstrap, rotation, `ssh babar` smoke tests,
-deploy, routine ops) are kept for reviving the service and do not describe a
-running one. Local development and the local docker test work as written.
-
-### Before reviving
-
-- Publish the port on loopback only (`127.0.0.1:8080`). The bundled
-  `docker-compose.yml` still says `8080:8080`, which publishes on all
-  interfaces. Once changed, the `http://192.168.50.230:8080` checks below
-  will not answer from other LAN hosts; run them on Babar against
-  `localhost:8080`.
-- Rebuild on a current base image instead of reusing the kept container's.
-- Recreate the DNS record and the DSM reverse-proxy rule (see below).
+**Not deployed.** The container, image, project folder and `.env` were removed
+from Babar on 2026-12-19, and `gateway.monocularjack.com` no longer resolves.
+The host-side instructions below are how to deploy it again from scratch, with a
+new bearer token. Publish the port on loopback only (`127.0.0.1:8080`): the
+bundled `docker-compose.yml` still says `8080:8080`.
 
 Phase 0 — bootstrap + auth + deploy. `/health` is unauthed (liveness
 probes); all other routes require `Authorization: Bearer <token>`.

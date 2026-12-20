@@ -69,7 +69,7 @@ jobs:
           token: ${{ secrets.RELEASE_TOKEN }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
@@ -95,7 +95,7 @@ jobs:
 
       - name: Publish to PyPI
         if: steps.release.outputs.released == 'true' && inputs.dry_run != true
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1 as of 2026-07-28
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 as of 2026-07-28
         # No username/password — uses OIDC trusted publishing
         # Configure trusted publisher on PyPI:
         #   Settings → Publishing → Add publisher

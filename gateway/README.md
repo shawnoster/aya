@@ -6,9 +6,15 @@ design and roadmap at `notebook/projects/aya-gateway/README.md`.
 
 ## Status
 
+**Not deployed.** The container, image, project folder and `.env` were removed
+from Babar on 2026-12-19, and `gateway.monocularjack.com` no longer resolves.
+The host-side instructions below are how to deploy it again from scratch, with a
+new bearer token. Publish the port on loopback only (`127.0.0.1:8080`): the
+bundled `docker-compose.yml` still says `8080:8080`.
+
 Phase 0 — bootstrap + auth + deploy. `/health` is unauthed (liveness
 probes); all other routes require `Authorization: Bearer <token>`.
-Hosted on Babar (Synology DS224+), reverse-proxied at
+Designed to be hosted on Babar, reverse-proxied at
 `https://gateway.monocularjack.com` via DSM nginx. Business routes
 land in subsequent phases.
 
@@ -140,8 +146,11 @@ curl localhost:8080/health
 
 ## Deploy to Babar (production)
 
-Babar (Synology DS224+, `192.168.50.230`) hosts the production
-container, managed via **DSM Container Manager** (Projects). DSM nginx
+> **For revival.** The service is not currently deployed; see
+> [Before reviving](#before-reviving).
+
+In production, Babar (Synology DS224+, `192.168.50.230`) hosts the
+container, managed via **DSM Container Manager** (Projects), and DSM nginx
 reverse-proxies `gateway.monocularjack.com` (public HTTPS via Let's
 Encrypt) to `localhost:8080` on Babar. Bearer auth is the security
 primitive — see the rationale in

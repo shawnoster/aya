@@ -2,6 +2,33 @@
 
 <!-- version list -->
 
+## v2.3.4 (2026-10-27)
+
+### Bug Fixes
+
+- **relay**: Fetch known senders first under an authors filter
+  ([#392](https://github.com/shawnoster/aya/pull/392),
+  [`9a348f2`](https://github.com/shawnoster/aya/commit/9a348f22fcd63a2b9d9546b16568d9f30872a001))
+
+
+## v2.3.3 (2026-10-26)
+
+### Bug Fixes
+
+- **relay**: Page back in time until an empty page
+  ([#389](https://github.com/shawnoster/aya/pull/389),
+  [`8d54ff9`](https://github.com/shawnoster/aya/commit/8d54ff910a9b3f3d8f100bece9bb42cc4b27ae4f))
+
+
+## v2.3.2 (2026-10-26)
+
+### Bug Fixes
+
+- **relay**: Verify event ids and signatures, and skip bad frames
+  ([#386](https://github.com/shawnoster/aya/pull/386),
+  [`7d7f85d`](https://github.com/shawnoster/aya/commit/7d7f85d055b0b4a1e1f1d9fa4ea9364bf986e065))
+
+
 ## v2.3.1 (2026-10-26)
 
 ### Bug Fixes

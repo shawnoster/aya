@@ -13,6 +13,7 @@ from typing import Any
 
 import websockets
 from coincurve import PrivateKey as Secp256k1PrivateKey
+from coincurve import PublicKeyXOnly
 from websockets.asyncio.client import ClientConnection
 
 from aya.adapters import clock
@@ -42,6 +43,12 @@ _MAX_RETRIES_FETCH = 3
 # Fetch pagination — events per REQ batch.  Pagination continues with an
 # `until` cursor until the relay returns fewer events than this size.
 _FETCH_PAGE_SIZE = 200
+# Last-resort backstop only; the cursor rule in _fetch_from_relay is what ends
+# paging. Someone posting about limit x 500 events in the window (100k, or 25k
+# on a relay capped at 50; each block of `limit` at one second costs two pages)
+# could still push older packets past it. That is volume spam, logged when hit,
+# and the known-senders query in fetch_pending is unaffected by strangers' volume.
+_MAX_FETCH_PAGES = 1000
 # Default look-back window used when no `since` is specified.  Matches the
 # default packet TTL (7 days) so no live packet can fall outside the window.
 _DEFAULT_FETCH_WINDOW_DAYS = 7
@@ -225,6 +232,7 @@ class RelayClient:
     async def fetch_pending(
         self,
         since: datetime | None = None,
+        authors: list[str] | None = None,
     ) -> AsyncIterator[Packet]:
         """Yield packets addressed to this instance's pubkey, querying all relays. **ASYNC.**
 
@@ -235,6 +243,12 @@ class RelayClient:
         (matching the packet TTL) is applied so the scan is bounded to the
         live-packet window.  Pass an explicit *since* to override that lower
         bound.
+
+        *authors* are the Nostr keys of known senders. When given, each relay
+        is asked for those first, in their own paging, so strangers posting
+        to this inbox can't take the page slots a known sender's packet needs
+        (a block at its exact second, or sheer volume). The open inbox query
+        still follows, for first contact and senders not yet known.
 
         Usage::
 
@@ -258,12 +272,14 @@ class RelayClient:
         unreachable: list[str] = []
         self.last_fetch_unreachable = unreachable
         for relay_url in self._relay_urls:
+            queries = [authors, None] if authors else [None]
             try:
-                async for packet in self._fetch_from_relay(relay_url, since):
-                    key = (packet.id, packet.transport_pubkey)
-                    if key not in seen:
-                        seen.add(key)
-                        yield packet
+                for query_authors in queries:
+                    async for packet in self._fetch_from_relay(relay_url, since, query_authors):
+                        key = (packet.id, packet.transport_pubkey)
+                        if key not in seen:
+                            seen.add(key)
+                            yield packet
             except RelayUnreachableError:
                 unreachable.append(relay_url)
         if unreachable and len(unreachable) == len(self._relay_urls):
@@ -276,18 +292,24 @@ class RelayClient:
         self,
         relay_url: str,
         since: datetime | None,
+        authors: list[str] | None = None,
     ) -> AsyncIterator[Packet]:
         """Fetch all matching packets from a single relay, paginating via `until`.
 
-        Sends REQ filters with ``limit=_FETCH_PAGE_SIZE``.  After each page,
-        if the relay returned a full page the cursor advances to
-        ``oldest_seen_ts`` (inclusive) and another REQ is issued.  Pagination
-        stops when:
+        Sends REQ filters with ``limit=_FETCH_PAGE_SIZE``. After each page the
+        cursor moves to the page's oldest second (inclusive, repeats dropped),
+        or one second before it when the whole page is that one second, and
+        another REQ is issued. Paging stops on an empty page (or one with no usable
+        timestamp), when the relay ignores ``until``, or at the
+        ``_MAX_FETCH_PAGES`` backstop. A short page is not the end: relays cap
+        ``limit`` and drop expired or deleted events after applying it.
 
-        * the page is smaller than ``_FETCH_PAGE_SIZE`` (relay exhausted), or
-        * no ``created_at`` timestamp is available to advance the cursor, or
-        * no new event IDs were seen in the last page (no progress — guards
-          against infinite loops when many events share the same timestamp).
+        Known limit: events sharing one second can't be paged within that
+        second using since/until/limit. Someone who posts a page's worth of
+        events at a real packet's second, with lower ids, can push it out of
+        this query. ``fetch_pending`` therefore asks for known senders under
+        an ``authors`` filter first, where strangers' events can't appear; the
+        limit remains only for senders not yet known.
 
         When *since* is omitted a default look-back window of
         ``_DEFAULT_FETCH_WINDOW_DAYS`` is applied (matching the packet TTL) so
@@ -299,9 +321,9 @@ class RelayClient:
             since if since is not None else (now - timedelta(days=_DEFAULT_FETCH_WINDOW_DAYS))
         )
         until: int | None = None
-        seen_event_ids: set[str] = set()  # intra-relay dedup for inclusive cursor
+        seen_event_ids: set[str] = set()  # a relay may repeat an event across pages
 
-        while True:
+        for _page in range(_MAX_FETCH_PAGES):
             filter_: dict[str, Any] = {
                 "kinds": [AYA_KIND],
                 "#p": [self.public_key_hex],
@@ -310,10 +332,13 @@ class RelayClient:
             }
             if until is not None:
                 filter_["until"] = until
+            if authors:
+                filter_["authors"] = authors
 
-            sub_id = f"aya-{now.timestamp():.0f}-{until or 'first'}"
+            scope = "known" if authors else "open"
+            sub_id = f"aya-{scope}-{now.timestamp():.0f}-{until or 'first'}"
 
-            # Collect the raw events for this page so we can count them and
+            # Collect the raw events for this page so we can
             # determine the oldest timestamp before deciding whether to paginate.
             page_events: list[dict[str, Any]] = []
             fetch_ok = False
@@ -353,21 +378,31 @@ class RelayClient:
             if not fetch_ok:
                 raise RelayUnreachableError(relay_url)
 
-            # Process events, track the oldest timestamp for cursor advancement,
-            # and count truly new events (guards against infinite loops when many
-            # events share the same created_at at the page boundary).
+            # Process events and track the page's time span for the cursor.
             oldest_ts: int | None = None
-            new_event_count = 0
+            newest_ts: int | None = None
             for raw in page_events:
                 raw_ts = raw.get("created_at")
-                if isinstance(raw_ts, int) and (oldest_ts is None or raw_ts < oldest_ts):
-                    oldest_ts = raw_ts
-                event_id: str | None = raw.get("id")
-                if event_id is not None:
-                    if event_id in seen_event_ids:
-                        continue  # already yielded via inclusive cursor overlap
-                    seen_event_ids.add(event_id)
-                new_event_count += 1
+                # `type is int`, not isinstance: JSON true is a bool, and a bool
+                # cursor would jump the page window back to 1970.
+                if type(raw_ts) is int:
+                    if oldest_ts is None or raw_ts < oldest_ts:
+                        oldest_ts = raw_ts
+                    if newest_ts is None or raw_ts > newest_ts:
+                        newest_ts = raw_ts
+                event_id = raw.get("id")
+                # Only string ids dedup: an unhashable id (a list, say) would
+                # otherwise raise here and end the fetch for every relay.
+                if isinstance(event_id, str) and event_id in seen_event_ids:
+                    continue  # already yielded from an earlier page
+                # After the cursor bookkeeping, so forged events still give the
+                # page a timestamp and can't make it look empty.
+                if not verify_event(raw):
+                    logger.debug("Skipping an event with a bad id or signature")
+                    continue
+                # Only verified ids claim a slot: a fake carrying a real event's
+                # id must not make the real one look already seen.
+                seen_event_ids.add(raw["id"])
                 try:
                     # Skip pairing events — same kind (5999) but not
                     # Packet-shaped. Constants live in relay.py to avoid
@@ -389,11 +424,6 @@ class RelayClient:
                     # (base64 NIP-44 payload) → decrypt first.  Checking the leading
                     # character avoids masking parse/validation errors in malformed
                     # JSON packets by misattributing them as decryption failures.
-                    if not raw.get("pubkey"):
-                        logger.warning(
-                            "Skipping event %s: no publisher pubkey", raw.get("id", "?")[:8]
-                        )
-                        continue
                     if content.lstrip().startswith("{"):
                         packet = Packet.from_json(content)
                     else:
@@ -404,7 +434,7 @@ class RelayClient:
                         except ValueError as crypto_exc:
                             logger.warning(
                                 "Skipping event %s: NIP-44 decryption failed — %s",
-                                raw.get("id", "?")[:8],
+                                raw["id"][:8],  # a string: verify_event checked it
                                 crypto_exc,
                             )
                             continue
@@ -417,20 +447,34 @@ class RelayClient:
                 except Exception as exc:  # noqa: BLE001 — one bad event must not end the poll
                     logger.warning("Skipping malformed event: %s", exc)
 
-            # Stop paginating if the relay is exhausted (partial page), if we
-            # have no timestamp cursor to advance, or if no new events were seen
-            # (inclusive cursor already covered the remaining events at oldest_ts).
-            if len(page_events) < _FETCH_PAGE_SIZE or oldest_ts is None or new_event_count == 0:
-                break
+            if oldest_ts is None:
+                break  # empty: nothing older is left
 
-            until = oldest_ts  # inclusive: re-fetch the boundary timestamp
+            # An honest relay never returns anything newer than `until`. Without
+            # this check, the inclusive cursor below could repeat forever.
+            if until is not None and newest_ts is not None and newest_ts > until:
+                logger.warning("Relay %s ignored the until cursor; stopping", relay_url)
+                break
+            # Either branch moves the cursor strictly back in time, so paging
+            # always ends.
+            if until is None or oldest_ts < until:  # noqa: SIM108 — two cases, two comments
+                # Re-ask from the page's oldest second, inclusive: a page boundary
+                # (or events the relay dropped after applying `limit`) may have
+                # split that second. Repeats are dropped as seen.
+                until = oldest_ts
+            else:
+                # Already asked from this second and got only this second back:
+                # a page-long block there (anyone can post one). Step past it;
+                # any further events at exactly that second are skipped.
+                until = oldest_ts - 1
             logger.debug(
-                "Relay %s: fetched %d events (%d new), advancing cursor to until=%d",
+                "Relay %s: fetched %d events, advancing cursor to until=%d",
                 relay_url,
                 len(page_events),
-                new_event_count,
                 until,
             )
+        else:
+            logger.warning("Relay %s: stopped after %d pages", relay_url, _MAX_FETCH_PAGES)
 
     async def send_receipt(self, packet: Packet, sender_nostr_pubkey: str) -> None:
         """Publish a read receipt for the given packet to all configured relays. **ASYNC.**
@@ -536,11 +580,23 @@ async def _read_until_eose(
     """
     async with asyncio.timeout(eose_timeout):
         async for raw_msg in ws:
-            msg = json.loads(raw_msg)
+            # One malformed frame (or JSON nested deep enough to blow the
+            # recursion limit) must not end the subscription.
+            try:
+                msg = json.loads(raw_msg)
+            except Exception:  # noqa: BLE001 — skip the frame, keep reading
+                logger.debug("Skipping unparseable relay message")
+                continue
             match msg:
-                case ["EVENT", sid, event] if sid == sub_id:
+                case ["EVENT", sid, dict() as event] if sid == sub_id:
                     yield event
                 case ["EOSE", sid] if sid == sub_id:
+                    return
+                case ["CLOSED", sid, *reason] if sid == sub_id:
+                    # The relay refused or ended the subscription (a filter it
+                    # won't serve, a rate limit). Say so rather than wait out
+                    # the EOSE timeout and pass it off as an ordinary page.
+                    logger.warning("Relay closed subscription %s: %s", sub_id, reason)
                     return
                 case ["NOTICE", notice]:
                     logger.debug("Relay notice: %s", notice)
@@ -562,6 +618,28 @@ def _compute_event_id(
         ensure_ascii=False,
     )
     return hashlib.sha256(serialised.encode()).hexdigest()
+
+
+def verify_event(event: dict[str, Any]) -> bool:
+    """True if *event*'s id matches its content and its signature is the pubkey's.
+
+    Without this, the pubkey on an event is whatever the relay says it is. With
+    it, a relay can still withhold events but cannot forge or alter them.
+    """
+    try:
+        expected = _compute_event_id(
+            pubkey=event["pubkey"],
+            created_at=event["created_at"],
+            kind=event["kind"],
+            tags=event["tags"],
+            content=event["content"],
+        )
+        if event["id"] != expected:
+            return False
+        key = PublicKeyXOnly(bytes.fromhex(event["pubkey"]))
+        return bool(key.verify(bytes.fromhex(event["sig"]), bytes.fromhex(expected)))
+    except Exception:  # noqa: BLE001 — anything malformed is simply unverified
+        return False
 
 
 def _sign_hex(event_id_hex: str, private_key_hex: str) -> str:
